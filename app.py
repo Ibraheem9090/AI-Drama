@@ -1,8 +1,6 @@
 import contextlib
-import csv
 import io
 import json
-import math
 import os
 import re
 import subprocess
@@ -20,26 +18,20 @@ from PIL import Image, ImageDraw
 
 NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
-SYNCTOON_REPO_URL = "https://github.com/Automate-Animation/synctoon.git"
+STICKMAN_REPO_URL = "https://github.com/kaomei/stickman-video-director.git"
 
-EXPRESSIVE_CARTOON_ANCHOR = (
-    "stylized 3D and illustrated cartoon character style with large expressive eyes, "
-    "smooth rounded proportions, warm soft lighting, clean expressive facial features, "
-    "and lively animated character appeal"
-)
+STICKMAN_STYLE_PRESETS: Dict[str, str] = {
+    "A1 Classic Minimalist (Light)": "stickman animation, hollow-head minimalist stick figure on clean white canvas, bold black lines, up to 3 accent colors, crisp motion beats",
+    "A1 Classic Minimalist (Dark)": "stickman animation, minimalist white stick figure on dark background, clean line art, high contrast, crisp motion beats",
+    "A4 Cozy Storytelling": "stickman animation, expressive round white-headed stick character in warm everyday 2D environments, soft lighting, smooth transitions",
+    "A6 Amber Noir": "stickman animation, hooded stick character in warm golden light and deep plum shadows, dramatic contrast, expressive story beats",
+    "B1 Minimal Line Art": "stickman animation, near-white paper texture, expressive black line-art character with clear facial expressions, clean 2D animation",
+    "B2 Colorful Hand-Drawn": "stickman animation, warm paper texture, soft hand-drawn colors, expressive stick character with clear actions",
+}
 
 BLOCKED_HARMFUL_TERMS = [
     "gore", "bloodbath", "dismember", "non-consensual", "self-harm", "suicide"
 ]
-
-STYLE_ANCHORS: Dict[str, str] = {
-    "Expressive 3D Cartoon": "stylized 3D cartoon animation, large expressive eyes, smooth rounded shapes, warm soft studio lighting",
-    "Illustrated Storybook Cartoon": "expressive illustrated cartoon art, big expressive eyes, smooth rounded characters, warm soft shading",
-    "Rural Cartoon": "warm hand-painted Indian rural cartoon animation, expressive characters, golden hour sunlight, mud cottages, lush fields",
-    "Anime Cartoon": "expressive family-friendly anime cartoon style, large expressive eyes, warm sky lighting, clean cel shading",
-}
-
-VISEMES = ["closed", "A_E", "O", "M_B_P", "F_V", "L_TH"]
 
 
 # ==============================================================================
@@ -51,29 +43,25 @@ class Scene:
     id: int
     narration: str
     visual_prompt: str
-    motion_cue: str = "expressive lip sync while speaking, head tilt, and gentle gesture"
-    emotion: str = "happy"
-    gesture: str = "explain"
-    zoom: str = "medium"
-    duration_sec: float = 5.0
+    beat_0_3s: str = "character enters and reacts to the setup"
+    beat_3_7s: str = "character performs main action or gesture"
+    beat_7_10s: str = "character transitions toward next beat"
+    duration_sec: float = 10.0
     image_path: Optional[str] = None
     audio_path: Optional[str] = None
-    frames_csv_path: Optional[str] = None
 
 
 @dataclass
 class ProjectState:
-    project_id: str = "cartoon_story_01"
+    project_id: str = "stickman_story_01"
+    director_mode: str = "Autopilot Style (Local Render)"
     audience_mode: str = "Kids & Family"
     prompt: str = ""
     language: str = "Hindi"
-    style_template: str = "Expressive 3D Cartoon"
-    character_sheet: str = (
-        "Expressive cartoon character with large eyes, rounded features, consistent outfit, "
-        "clear mouth expressions for lip sync, and warm soft lighting"
-    )
+    stickman_style: str = "B1 Minimal Line Art"
+    character_lock: str = "Recurring stickman main character with consistent head/outfit/accent color across every clip"
     aspect_ratio: str = "9:16"
-    target_scenes: int = 4
+    target_scenes: int = 3
     story_text: str = ""
     scenes: List[Scene] = field(default_factory=list)
     output_video_path: Optional[str] = None
@@ -84,10 +72,10 @@ class ProjectState:
 
 
 # ==============================================================================
-# CARTOON STYLE & CHARACTER GUARDRAILS
+# GUARDRAILS & PROMPT COMPOSER
 # ==============================================================================
 
-def sanitize_story_text(text: str, audience_mode: str, fallback: str) -> str:
+def sanitize_text(text: str, audience_mode: str, fallback: str) -> str:
     cleaned = (text or "").strip()
     for term in BLOCKED_HARMFUL_TERMS:
         cleaned = re.sub(rf"\b{re.escape(term)}\b", "", cleaned, flags=re.IGNORECASE)
@@ -98,42 +86,29 @@ def sanitize_story_text(text: str, audience_mode: str, fallback: str) -> str:
     return cleaned if cleaned else fallback
 
 
-def build_locked_character_prompt(character_sheet: str) -> str:
-    safe_char = sanitize_story_text(
-        character_sheet,
-        audience_mode="Kids & Family",
-        fallback="expressive cartoon character with large eyes, rounded features, and consistent outfit",
+def compose_stickman_scene_prompt(state: ProjectState, scene: Scene) -> str:
+    style_desc = STICKMAN_STYLE_PRESETS.get(
+        state.stickman_style,
+        STICKMAN_STYLE_PRESETS["B1 Minimal Line Art"],
     )
-    return f"LOCKED CARTOON CHARACTER (exact same character design across every scene): {safe_char}"
-
-
-def compose_scene_prompt(state: ProjectState, scene: Scene) -> str:
-    anchor = STYLE_ANCHORS.get(state.style_template, EXPRESSIVE_CARTOON_ANCHOR)
-    locked_char = build_locked_character_prompt(state.character_sheet)
-    safe_scene = sanitize_story_text(
+    safe_char = sanitize_text(
+        state.character_lock,
+        state.audience_mode,
+        "consistent recurring stickman character",
+    )
+    safe_visual = sanitize_text(
         scene.visual_prompt,
-        audience_mode=state.audience_mode,
-        fallback="cartoon character speaking expressively in a well-lit scene",
-    )
-    motion_note = sanitize_story_text(
-        scene.motion_cue,
-        audience_mode=state.audience_mode,
-        fallback="expressive lip sync, lively character motion, and warm shading",
-    )
-    tone_note = (
-        "whimsical kids-friendly cartoon tone"
-        if state.audience_mode == "Kids & Family"
-        else "rich dramatic and emotional storytelling rendered in the same expressive cartoon character style"
+        state.audience_mode,
+        "stickman character in an expressive scene",
     )
     return (
-        f"{EXPRESSIVE_CARTOON_ANCHOR}. "
-        f"{anchor}. "
-        f"{tone_note}. "
-        f"{locked_char}. "
-        f"Scene action: {safe_scene}. "
-        f"Emotion: {scene.emotion}. Gesture: {scene.gesture}. "
-        f"Animation & lip-sync cue: {motion_note}. "
-        f"Keep character face, eyes, hair, and outfit 100% consistent."
+        f"{style_desc}. "
+        f"Character continuity lock: {safe_char}. "
+        f"Scene setting & action: {safe_visual}. "
+        f"Beat [0-3s]: {scene.beat_0_3s}. "
+        f"Beat [3-7s]: {scene.beat_3_7s}. "
+        f"Beat [7-10s]: {scene.beat_7_10s}. "
+        f"Concrete character movement, no idle static pose."
     )
 
 
@@ -187,11 +162,11 @@ class StatelessNvidiaClient:
 
 
 # ==============================================================================
-# PIPELINE HELPERS + SYNCTOON INTEGRATION
+# PIPELINE HELPERS + STICKMAN DIRECTOR BRIDGE
 # ==============================================================================
 
 def get_workspace_dir() -> Path:
-    base = Path(tempfile.gettempdir()) / "animated_story_studio"
+    base = Path(tempfile.gettempdir()) / "stickman_story_studio"
     base.mkdir(parents=True, exist_ok=True)
     return base
 
@@ -209,10 +184,9 @@ def parse_scenes_json(
         return [
             Scene(
                 id=i,
-                narration=sanitize_story_text(sent, audience_mode, "Let's continue the story."),
-                visual_prompt=f"Expressive cartoon character in scene {i}, warm soft lighting",
-                motion_cue="expressive lip sync while speaking, gentle head and arm motion",
-                duration_sec=5.0,
+                narration=sanitize_text(sent, audience_mode, "Let's continue."),
+                visual_prompt=f"Stickman clip {i} with clear action and staging",
+                duration_sec=10.0,
             )
             for i, sent in enumerate(sentences[:target_scenes], start=1)
         ]
@@ -223,25 +197,20 @@ def parse_scenes_json(
         scenes.append(
             Scene(
                 id=int(item.get("id", idx)),
-                narration=sanitize_story_text(
+                narration=sanitize_text(
                     str(item.get("narration", "")),
                     audience_mode,
-                    "Let's continue the story.",
+                    "Let's continue.",
                 ),
-                visual_prompt=sanitize_story_text(
+                visual_prompt=sanitize_text(
                     str(item.get("visual_prompt", "")),
                     audience_mode,
-                    "Expressive cartoon character in a detailed animated scene",
+                    "Stickman character acting out the scene",
                 ),
-                motion_cue=sanitize_story_text(
-                    str(item.get("motion_cue", "")),
-                    audience_mode,
-                    "expressive lip sync while speaking, natural body and facial animation",
-                ),
-                emotion=str(item.get("emotion", "happy")).strip() or "happy",
-                gesture=str(item.get("gesture", "explain")).strip() or "explain",
-                zoom=str(item.get("zoom", "medium")).strip() or "medium",
-                duration_sec=max(2.0, min(15.0, float(item.get("duration_sec", 5.0)))),
+                beat_0_3s=str(item.get("beat_0_3s", "character starts motion and reacts")).strip(),
+                beat_3_7s=str(item.get("beat_3_7s", "main action or gesture unfolds")).strip(),
+                beat_7_10s=str(item.get("beat_7_10s", "transition toward next clip")).strip(),
+                duration_sec=max(3.0, min(15.0, float(item.get("duration_sec", 10.0)))),
             )
         )
     return scenes
@@ -249,20 +218,19 @@ def parse_scenes_json(
 
 def default_placeholder_image(prompt: str, aspect_ratio: str, out_path: Path) -> Path:
     width, height = (720, 1280) if aspect_ratio == "9:16" else (1280, 720)
-    img = Image.new("RGB", (width, height), color=(28, 37, 62))
+    img = Image.new("RGB", (width, height), color=(245, 245, 242))
     draw = ImageDraw.Draw(img)
-    draw.rectangle([24, 24, width - 24, height - 24], outline=(120, 160, 255), width=3)
-    wrapped = "\n".join(prompt[i : i + 42] for i in range(0, min(len(prompt), 252), 42))
-    draw.text((48, 56), wrapped, fill=(242, 245, 255))
+    draw.rectangle([24, 24, width - 24, height - 24], outline=(30, 30, 30), width=3)
+    wrapped = "\n".join(prompt[i : i + 44] for i in range(0, min(len(prompt), 264), 44))
+    draw.text((48, 56), wrapped, fill=(20, 20, 20))
     img.save(out_path)
     return out_path
 
 
-def generate_scene_image(prompt: str, aspect_ratio: str, out_path: Path) -> Path:
+def generate_stickman_image(prompt: str, aspect_ratio: str, out_path: Path) -> Path:
     width, height = (720, 1280) if aspect_ratio == "9:16" else (1280, 720)
     encoded_prompt = urllib.parse.quote(prompt[:500])
     url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={width}&height={height}&nologo=true"
-
     try:
         resp = requests.get(url, timeout=90)
         resp.raise_for_status()
@@ -293,7 +261,6 @@ def synthesize_narration_audio(text: str, language: str, out_path: Path) -> Path
 
     lang_code = "hi" if language.strip().lower().startswith("hin") else "en"
     mp3_temp = out_path.with_suffix(".mp3")
-
     try:
         tts = gTTS(text=clean_text, lang=lang_code, slow=False)
         tts.save(str(mp3_temp))
@@ -327,69 +294,21 @@ def get_audio_duration(wav_path: Path) -> float:
         return float(frames / rate)
 
 
-def build_synctoon_frame_plan(scene: Scene, fps: int = 24) -> Path:
+def try_run_autopilot_mjs(repo_dir: Path, project_json: Path, out_dir: Path) -> Optional[Path]:
     """
-    Writes a synctoon-style per-frame animation table (video_frames_info.csv)
-    mapping frames to emotion, gesture, zoom, and mouth viseme cues.
+    Attempts to invoke scripts/autopilot.mjs if kaomei/stickman-video-director
+    is cloned locally with Node 20+ installed.
     """
-    out_csv = Path(scene.image_path).with_name(f"scene_{scene.id:02d}_frames.csv") if scene.image_path else (
-        get_workspace_dir() / f"scene_{scene.id:02d}_frames.csv"
-    )
-    total_frames = max(1, int(scene.duration_sec * fps))
-    words = [w for w in re.split(r"\s+", scene.narration.strip()) if w]
-
-    with open(out_csv, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["frame", "time_sec", "emotion", "gesture", "zoom", "viseme", "word"])
-        for frame_idx in range(total_frames):
-            t_sec = round(frame_idx / fps, 3)
-            if words:
-                w_idx = min(len(words) - 1, int((frame_idx / total_frames) * len(words)))
-                word = words[w_idx]
-                viseme = VISEMES[(frame_idx // 3) % len(VISEMES)]
-            else:
-                word = ""
-                viseme = "closed"
-            writer.writerow([frame_idx, t_sec, scene.emotion, scene.gesture, scene.zoom, viseme, word])
-
-    scene.frames_csv_path = str(out_csv)
-    return out_csv
-
-
-def try_run_synctoon_cli(
-    synctoon_dir: Path,
-    script_file: Path,
-    audio_file: Path,
-    out_dir: Path,
-    fps: int = 24,
-) -> Optional[Path]:
-    """
-    Runs Automate-Animation/synctoon's create_animation.py from core/ if present.
-    Returns the rendered video path if successful, or None to fall back.
-    """
-    core_dir = synctoon_dir / "core"
-    entry = core_dir / "create_animation.py"
-    if not entry.exists():
+    script_path = repo_dir / "scripts" / "autopilot.mjs"
+    if not script_path.exists():
         return None
-
     out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "python",
-        "create_animation.py",
-        "--script",
-        str(script_file.resolve()),
-        "--audio",
-        str(audio_file.resolve()),
-        "--out-dir",
-        str(out_dir.resolve()),
-        "--fps",
-        str(fps),
-    ]
+    cmd = ["node", str(script_path.resolve()), "--input", str(project_json.resolve()), "--out", str(out_dir.resolve())]
     try:
-        subprocess.run(cmd, cwd=str(core_dir), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        mp4_candidates = sorted(out_dir.glob("*.mp4"))
-        return mp4_candidates[0] if mp4_candidates else None
-    except subprocess.CalledProcessError:
+        subprocess.run(cmd, cwd=str(repo_dir), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        mp4s = sorted(out_dir.glob("*.mp4"))
+        return mp4s[0] if mp4s else None
+    except Exception:
         return None
 
 
@@ -413,17 +332,33 @@ def export_animated_gif(mp4_path: Path, gif_path: Path, width: int = 480) -> Pat
     return gif_path
 
 
-def render_video_ffmpeg(
+def render_stickman_media(
     state: ProjectState,
-    image_fn: Callable[[str, str, Path], Path] = generate_scene_image,
+    image_fn: Callable[[str, str, Path], Path] = generate_stickman_image,
     tts_fn: Callable[[str, str, Path], Path] = synthesize_narration_audio,
     fps: int = 24,
     create_gif: bool = True,
-    synctoon_dir: Optional[Path] = None,
+    stickman_repo_dir: Optional[Path] = None,
 ) -> Path:
     proj_dir = get_workspace_dir() / state.project_id
     assets_dir = proj_dir / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
+
+    # Save director brief JSON compatible with stickman-video-director workflows
+    brief_path = proj_dir / "director_brief.json"
+    brief_path.write_text(json.dumps(state.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if stickman_repo_dir and stickman_repo_dir.exists():
+        external_mp4 = try_run_autopilot_mjs(stickman_repo_dir, brief_path, assets_dir / "autopilot_out")
+        if external_mp4 and external_mp4.exists():
+            final_video = proj_dir / "final_story.mp4"
+            subprocess.run(["ffmpeg", "-y", "-i", str(external_mp4), "-c", "copy", str(final_video)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            state.output_video_path = str(final_video)
+            if create_gif:
+                gif_out = proj_dir / "final_story.gif"
+                export_animated_gif(final_video, gif_out, width=480 if state.aspect_ratio == "9:16" else 640)
+                state.output_gif_path = str(gif_out)
+            return final_video
 
     width, height = (720, 1280) if state.aspect_ratio == "9:16" else (1280, 720)
     clip_paths: List[Path] = []
@@ -435,7 +370,7 @@ def render_video_ffmpeg(
             else (assets_dir / f"scene_{scene.id:02d}.png")
         )
         if not img_file.exists():
-            composed = compose_scene_prompt(state, scene)
+            composed = compose_stickman_scene_prompt(state, scene)
             img_file = image_fn(composed, state.aspect_ratio, img_file)
             scene.image_path = str(img_file)
 
@@ -450,64 +385,43 @@ def render_video_ffmpeg(
 
         audio_dur = get_audio_duration(audio_file)
         clip_dur = max(scene.duration_sec, audio_dur + 0.3)
-        scene.duration_sec = clip_dur
-        build_synctoon_frame_plan(scene, fps=fps)
-
+        total_frames = max(1, int(clip_dur * fps))
         clip_file = assets_dir / f"clip_{scene.id:02d}.mp4"
-        synctoon_clip: Optional[Path] = None
 
-        if synctoon_dir and synctoon_dir.exists():
-            script_txt = assets_dir / f"scene_{scene.id:02d}_script.txt"
-            script_txt.write_text(scene.narration, encoding="utf-8")
-            synctoon_clip = try_run_synctoon_cli(
-                synctoon_dir=synctoon_dir,
-                script_file=script_txt,
-                audio_file=audio_file,
-                out_dir=assets_dir / f"synctoon_scene_{scene.id:02d}",
-                fps=fps,
-            )
-
-        if synctoon_clip and synctoon_clip.exists():
-            clip_file = synctoon_clip
-        else:
-            total_frames = max(1, int(clip_dur * fps))
-            # Speech-cadence motion & gentle zoom/pan driven by scene cues
-            amp_z = 0.06 if scene.zoom in ("in", "close") else 0.04
-            vf_filter = (
-                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
-                f"zoompan=z='1.04+{amp_z}*abs(sin(on*0.22))':"
-                f"x='(iw-iw/zoom)/2 + (iw*0.015)*sin(on*0.28)':"
-                f"y='(ih-ih/zoom)/2 + (ih*0.012)*abs(sin(on*0.35))':"
-                f"d={total_frames}:s={width}x{height}:fps={fps},"
-                f"format=yuv420p"
-            )
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-loop",
-                "1",
-                "-i",
-                str(img_file),
-                "-i",
-                str(audio_file),
-                "-vf",
-                vf_filter,
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                "-t",
-                f"{clip_dur:.2f}",
-                "-shortest",
-                str(clip_file),
-            ]
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
+        vf_filter = (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+            f"zoompan=z='1.03+0.05*abs(sin(on*0.24))':"
+            f"x='(iw-iw/zoom)/2 + (iw*0.02)*sin(on*0.30)':"
+            f"y='(ih-ih/zoom)/2 + (ih*0.015)*abs(sin(on*0.38))':"
+            f"d={total_frames}:s={width}x{height}:fps={fps},"
+            f"format=yuv420p"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loop",
+            "1",
+            "-i",
+            str(img_file),
+            "-i",
+            str(audio_file),
+            "-vf",
+            vf_filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-t",
+            f"{clip_dur:.2f}",
+            "-shortest",
+            str(clip_file),
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         clip_paths.append(clip_file)
 
     concat_list = assets_dir / "clips.txt"
@@ -544,7 +458,7 @@ def render_video_ffmpeg(
 # STREAMLIT APP
 # ==============================================================================
 
-st.set_page_config(page_title="Expressive Cartoon Story Studio", layout="wide")
+st.set_page_config(page_title="Stickman Video Director Studio", layout="wide")
 
 if "project_state" not in st.session_state:
     st.session_state.project_state = ProjectState()
@@ -565,57 +479,53 @@ with st.sidebar:
     )
     model_name = st.text_input("NVIDIA Model ID", value=DEFAULT_NVIDIA_MODEL)
     state.project_id = st.text_input("Project ID", value=state.project_id)
-    synctoon_path_str = st.text_input(
-        "synctoon Repo Path (optional)",
-        value="./synctoon",
-        help=f"Clone {SYNCTOON_REPO_URL} here to invoke create_animation.py directly.",
+    repo_path_str = st.text_input(
+        "stickman-video-director Path (optional)",
+        value="./stickman-video-director",
+        help=f"Optional local clone of {STICKMAN_REPO_URL} to check scripts/autopilot.mjs.",
     )
 
 client = StatelessNvidiaClient(api_key=api_key, model=model_name, enable_thinking=False)
-synctoon_dir = Path(synctoon_path_str).expanduser() if synctoon_path_str.strip() else None
+stickman_repo_dir = Path(repo_path_str).expanduser() if repo_path_str.strip() else None
 
-st.title("5-Step Expressive Cartoon Story Studio")
+st.title("5-Step Stickman Video Director")
 st.caption(
-    "Context-isolated pipeline • Expressive cartoon characters (Kids & Adult stories) • "
-    "synctoon frame/viseme cues, voiceover, MP4 & animated GIF"
+    "Context-isolated pipeline • Stickman style presets & [0–3s]/[3–7s]/[7–10s] beats • "
+    "Hindi & English voiceover, MP4 & GIF export"
 )
 
 tabs = st.tabs([
-    "1. Prompt & Setup",
-    "2. Story Draft",
-    "3. Scene Editor",
-    "4. Scene Images & Cues",
-    "5. Video & GIF Render",
+    "1. Director Setup",
+    "2. Script & Beats",
+    "3. Clip Storyboard",
+    "4. Stickman Visuals",
+    "5. Render MP4 & GIF",
 ])
 
-# --- STEP 1: PROMPT & SETUP ---
+# --- STEP 1: DIRECTOR SETUP ---
 with tabs[0]:
-    st.subheader("Step 1 — Storyline Mode, Language, Cartoon Style & Character Lock")
+    st.subheader("Step 1 — Mode, Audience, Language & Stickman Style")
     col1, col2, col3, col4 = st.columns(4)
     with col1:
+        state.director_mode = st.selectbox(
+            "Director Mode",
+            options=["Autopilot Style (Local Render)", "Director Mode (Storyboard & Clip Beats)"],
+            index=0 if state.director_mode.startswith("Autopilot") else 1,
+        )
+    with col2:
         state.audience_mode = st.selectbox(
-            "Storyline Depth",
+            "Storyline Mode",
             options=["Kids & Family", "Adult Detailed Story"],
             index=0 if state.audience_mode == "Kids & Family" else 1,
         )
-    with col2:
+    with col3:
         state.language = st.selectbox(
-            "Story & Narration Language",
+            "Narration & Script Language",
             options=["Hindi", "English", "Other"],
             index=0 if state.language == "Hindi" else (1 if state.language == "English" else 2),
         )
         if state.language == "Other":
             state.language = st.text_input("Specify Language", value="Hindi")
-    with col3:
-        state.style_template = st.selectbox(
-            "Cartoon Visual Template",
-            options=list(STYLE_ANCHORS.keys()),
-            index=(
-                list(STYLE_ANCHORS.keys()).index(state.style_template)
-                if state.style_template in STYLE_ANCHORS
-                else 0
-            ),
-        )
     with col4:
         state.aspect_ratio = st.selectbox(
             "Aspect Ratio",
@@ -623,207 +533,192 @@ with tabs[0]:
             index=0 if state.aspect_ratio == "9:16" else 1,
         )
 
-    state.target_scenes = st.slider("Number of Scenes", min_value=2, max_value=8, value=state.target_scenes)
-    state.character_sheet = st.text_input(
-        "Locked Cartoon Character Bible (consistent across every scene)",
-        value=state.character_sheet,
+    c_style, c_scenes = st.columns([3, 1])
+    with c_style:
+        state.stickman_style = st.selectbox(
+            "Stickman Style Preset",
+            options=list(STICKMAN_STYLE_PRESETS.keys()),
+            index=(
+                list(STICKMAN_STYLE_PRESETS.keys()).index(state.stickman_style)
+                if state.stickman_style in STICKMAN_STYLE_PRESETS
+                else 0
+            ),
+        )
+    with c_scenes:
+        state.target_scenes = st.slider("Number of Clips", min_value=2, max_value=8, value=state.target_scenes)
+
+    state.character_lock = st.text_input(
+        "Recurring Stickman Character Lock",
+        value=state.character_lock,
     )
     state.prompt = st.text_area(
-        "Enter your story prompt (kids or detailed adult storyline, in any language)",
+        "Topic or Story Prompt (kids or detailed adult storyline)",
         value=state.prompt,
         height=120,
     )
 
-# --- STEP 2: STORY IN TARGET LANGUAGE ---
+# --- STEP 2: SCRIPT ---
 with tabs[1]:
-    st.subheader(f"Step 2 — Story in {state.language} ({state.audience_mode})")
+    st.subheader(f"Step 2 — Script in {state.language} ({state.audience_mode})")
     default_cap = 160 if state.audience_mode == "Kids & Family" else 320
-    max_words = st.slider("Target Story Word Count Cap", min_value=80, max_value=500, value=default_cap, step=20)
+    max_words = st.slider("Target Script Word Count", min_value=80, max_value=500, value=default_cap, step=20)
 
-    if st.button("Generate / Regenerate Story", type="primary"):
+    if st.button("Generate / Regenerate Script", type="primary"):
         if not state.prompt.strip():
-            st.warning("Please enter a story prompt in Step 1 first.")
+            st.warning("Enter a topic or prompt in Step 1 first.")
         else:
-            with st.spinner("Generating cartoon story with stateless context..."):
-                safe_prompt = sanitize_story_text(state.prompt, state.audience_mode, "an expressive cartoon adventure")
-                locked_char = build_locked_character_prompt(state.character_sheet)
+            with st.spinner("Writing stickman script with stateless context..."):
+                safe_prompt = sanitize_text(state.prompt, state.audience_mode, "a stickman story")
                 depth_rule = (
-                    "Write a short, wholesome, child-friendly story with a clear beginning, middle, and ending."
+                    "Write a clear, wholesome, kid-friendly story script."
                     if state.audience_mode == "Kids & Family"
-                    else "Write a rich, detailed, character-driven storyline with clear emotional beats, dialogue/narration flow, and a strong resolution, while keeping it in a stylized cartoon character world."
+                    else "Write a detailed, engaging adult narrative script with a strong hook, turning points, and payoff."
                 )
                 sys_prompt = (
-                    f"You are a cartoon scriptwriter. {depth_rule} "
-                    f"Write strictly in {state.language} and keep it under {max_words} words. "
-                    "Output ONLY the story text."
+                    f"You are a stickman video scriptwriter. {depth_rule} "
+                    f"Write strictly in {state.language} under {max_words} words. "
+                    "Output ONLY the script text."
                 )
-                story_out = client.chat_stateless(
+                out = client.chat_stateless(
                     system_prompt=sys_prompt,
-                    user_prompt=f"{locked_char}\nPrompt: {safe_prompt}",
+                    user_prompt=f"Character Lock: {state.character_lock}\nTopic: {safe_prompt}",
                     max_tokens=1400,
                     temperature=0.7,
                 )
-                state.story_text = sanitize_story_text(story_out, state.audience_mode, story_out)
+                state.story_text = sanitize_text(out, state.audience_mode, out)
 
-    state.story_text = st.text_area(
-        "Edit Story Before Scene Breakdown",
-        value=state.story_text,
-        height=240,
-    )
+    state.story_text = st.text_area("Edit Script", value=state.story_text, height=230)
 
-# --- STEP 3: SCENE BREAKDOWN & SCENE EDITOR ---
+# --- STEP 3: CLIP STORYBOARD & BEATS ---
 with tabs[2]:
-    st.subheader("Step 3 — Scene Breakdown, Emotion/Gesture & Lip-Sync Cues")
+    st.subheader("Step 3 — Clip Storyboard & [0–3s] / [3–7s] / [7–10s] Beats")
 
-    if st.button("Build / Rebuild Scenes from Story", type="primary"):
+    if st.button("Build / Rebuild Clips from Script", type="primary"):
         if not state.story_text.strip():
-            st.warning("Generate or write a story in Step 2 first.")
+            st.warning("Generate or write a script in Step 2 first.")
         else:
-            with st.spinner("Splitting story into animated cartoon scenes..."):
-                trimmed_story = state.story_text.strip()[:2500]
-                locked_char = build_locked_character_prompt(state.character_sheet)
+            with st.spinner("Building stickman clip storyboard..."):
+                trimmed = state.story_text.strip()[:2500]
                 sys_prompt = (
-                    "Convert the story into a JSON array of animated cartoon scenes. "
-                    "Each scene object must have: "
-                    '"id" (integer starting at 1), '
-                    f'"narration" (spoken dialogue/narration line in {state.language} for lip sync and voiceover), '
-                    '"visual_prompt" (concise visual scene description in English using expressive large-eyed cartoon characters), '
-                    '"motion_cue" (character movement and mouth lip-sync cue in English), '
-                    '"emotion" (one of happy, curious, excited, thoughtful, surprised), '
-                    '"gesture" (one of explain, wave, point, nod, celebrate), '
-                    '"zoom" (one of medium, in, wide), '
-                    '"duration_sec" (number between 3 and 8). '
+                    "Convert the script into a JSON array of stickman video clips. "
+                    "Each object must have: "
+                    '"id" (int starting at 1), '
+                    f'"narration" (spoken narration in {state.language}), '
+                    '"visual_prompt" (concise stickman scene & staging in English), '
+                    '"beat_0_3s" (concrete action in first 0-3s in English), '
+                    '"beat_3_7s" (concrete action in 3-7s in English), '
+                    '"beat_7_10s" (concrete action or transition in 7-10s in English), '
+                    '"duration_sec" (number between 5 and 12). '
                     "Return ONLY valid JSON."
                 )
-                raw_json = client.chat_stateless(
+                raw = client.chat_stateless(
                     system_prompt=sys_prompt,
-                    user_prompt=f"{locked_char}\nCreate {state.target_scenes} scenes:\n{trimmed_story}",
-                    max_tokens=1500,
+                    user_prompt=f"Style: {state.stickman_style}\nCharacter: {state.character_lock}\nClips: {state.target_scenes}\nScript:\n{trimmed}",
+                    max_tokens=1600,
                     temperature=0.4,
                 )
-                state.scenes = parse_scenes_json(raw_json, trimmed_story, state.target_scenes, state.audience_mode)
+                state.scenes = parse_scenes_json(raw, trimmed, state.target_scenes, state.audience_mode)
 
     if not state.scenes:
-        st.info("No scenes yet. Click **Build / Rebuild Scenes from Story** above.")
+        st.info("No clips yet. Click **Build / Rebuild Clips from Script** above.")
     else:
         for idx, scene in enumerate(state.scenes):
-            with st.expander(f"Scene {scene.id} ({scene.duration_sec:.1f}s • {scene.emotion})", expanded=True):
-                c1, c2 = st.columns([2, 2])
+            with st.expander(f"Clip {scene.id} ({scene.duration_sec:.1f}s)", expanded=True):
+                c1, c2 = st.columns(2)
                 with c1:
                     new_narration = st.text_area(
-                        f"Narration / Dialogue for Lip Sync ({state.language})",
+                        f"Narration ({state.language})",
                         value=scene.narration,
-                        key=f"narration_{scene.id}_{idx}",
+                        key=f"nar_{scene.id}_{idx}",
                         height=80,
                     )
-                    new_motion = st.text_input(
-                        "Movement & Lip-Sync Cue (English)",
-                        value=scene.motion_cue,
-                        key=f"motion_{scene.id}_{idx}",
-                    )
+                    new_b0 = st.text_input("Beat [0–3s] (English)", value=scene.beat_0_3s, key=f"b0_{scene.id}_{idx}")
+                    new_b1 = st.text_input("Beat [3–7s] (English)", value=scene.beat_3_7s, key=f"b1_{scene.id}_{idx}")
                 with c2:
                     new_visual = st.text_area(
                         "Visual Prompt (English)",
                         value=scene.visual_prompt,
-                        key=f"visual_{scene.id}_{idx}",
+                        key=f"vis_{scene.id}_{idx}",
                         height=80,
                     )
-                    m1, m2, m3 = st.columns(3)
-                    with m1:
-                        new_emotion = st.text_input("Emotion", value=scene.emotion, key=f"emo_{scene.id}_{idx}")
-                    with m2:
-                        new_gesture = st.text_input("Gesture", value=scene.gesture, key=f"ges_{scene.id}_{idx}")
-                    with m3:
-                        new_dur = st.number_input(
-                            "Duration (s)",
-                            min_value=2.0,
-                            max_value=15.0,
-                            value=float(scene.duration_sec),
-                            step=0.5,
-                            key=f"dur_{scene.id}_{idx}",
-                        )
+                    new_b2 = st.text_input("Beat [7–10s] (English)", value=scene.beat_7_10s, key=f"b2_{scene.id}_{idx}")
+                    new_dur = st.number_input(
+                        "Duration (sec)",
+                        min_value=3.0,
+                        max_value=15.0,
+                        value=float(scene.duration_sec),
+                        step=0.5,
+                        key=f"dur_{scene.id}_{idx}",
+                    )
 
                 if new_narration != scene.narration:
                     scene.narration = new_narration
                     scene.audio_path = None
                 if (
                     new_visual != scene.visual_prompt
-                    or new_motion != scene.motion_cue
-                    or new_emotion != scene.emotion
-                    or new_gesture != scene.gesture
+                    or new_b0 != scene.beat_0_3s
+                    or new_b1 != scene.beat_3_7s
+                    or new_b2 != scene.beat_7_10s
                 ):
                     scene.visual_prompt = new_visual
-                    scene.motion_cue = new_motion
-                    scene.emotion = new_emotion
-                    scene.gesture = new_gesture
+                    scene.beat_0_3s = new_b0
+                    scene.beat_3_7s = new_b1
+                    scene.beat_7_10s = new_b2
                     scene.image_path = None
                 scene.duration_sec = float(new_dur)
 
-# --- STEP 4: PER-SCENE IMAGES & SYNCTOON FRAME CUES ---
+# --- STEP 4: STICKMAN VISUALS ---
 with tabs[3]:
-    st.subheader("Step 4 — Scene Images & synctoon Frame/Viseme Cues")
-    st.caption(
-        "Generates expressive cartoon character visuals and builds per-frame animation/viseme schedules."
-    )
+    st.subheader("Step 4 — Stickman Clip Visuals")
+    st.caption("Generates stickman frames using your selected style preset, character lock, and timed action beats.")
 
     if not state.scenes:
-        st.info("Create scenes in Step 3 first.")
+        st.info("Create clips in Step 3 first.")
     else:
-        if st.button("Generate All Scene Images & Frame Plans", type="primary"):
+        if st.button("Generate All Stickman Visuals", type="primary"):
             assets_dir = get_workspace_dir() / state.project_id / "assets"
             assets_dir.mkdir(parents=True, exist_ok=True)
-            with st.spinner("Generating scene images and synctoon frame tables..."):
+            with st.spinner("Generating stickman visuals..."):
                 for scene in state.scenes:
-                    composed = compose_scene_prompt(state, scene)
+                    composed = compose_stickman_scene_prompt(state, scene)
                     out_img = assets_dir / f"scene_{scene.id:02d}.png"
-                    scene.image_path = str(generate_scene_image(composed, state.aspect_ratio, out_img))
-                    build_synctoon_frame_plan(scene, fps=24)
+                    scene.image_path = str(generate_stickman_image(composed, state.aspect_ratio, out_img))
 
-        img_cols = st.columns(2)
+        cols = st.columns(2)
         for i, scene in enumerate(state.scenes):
-            with img_cols[i % 2]:
-                st.markdown(f"**Scene {scene.id}**")
+            with cols[i % 2]:
+                st.markdown(f"**Clip {scene.id}**")
                 if scene.image_path and Path(scene.image_path).exists():
                     st.image(scene.image_path, use_container_width=True)
                 else:
-                    st.caption("Image not generated yet.")
+                    st.caption("Visual not generated yet.")
 
-                if scene.frames_csv_path and Path(scene.frames_csv_path).exists():
-                    st.caption(f"Frame/viseme plan ready: `{Path(scene.frames_csv_path).name}`")
-
-                if st.button(f"Regenerate Scene {scene.id} Image", key=f"regen_img_{scene.id}"):
+                if st.button(f"Regenerate Clip {scene.id} Visual", key=f"regen_vis_{scene.id}"):
                     assets_dir = get_workspace_dir() / state.project_id / "assets"
                     assets_dir.mkdir(parents=True, exist_ok=True)
-                    with st.spinner(f"Regenerating Scene {scene.id} image..."):
-                        composed = compose_scene_prompt(state, scene)
+                    with st.spinner(f"Regenerating Clip {scene.id} visual..."):
+                        composed = compose_stickman_scene_prompt(state, scene)
                         out_img = assets_dir / f"scene_{scene.id:02d}.png"
-                        scene.image_path = str(generate_scene_image(composed, state.aspect_ratio, out_img))
-                        build_synctoon_frame_plan(scene, fps=24)
+                        scene.image_path = str(generate_stickman_image(composed, state.aspect_ratio, out_img))
                     st.rerun()
 
-# --- STEP 5: VIDEO & ANIMATED GIF RENDER ---
+# --- STEP 5: RENDER MP4 & GIF ---
 with tabs[4]:
-    st.subheader("Step 5 — Render Moving Cartoon MP4 & Looping GIF (synctoon + FFmpeg)")
-    st.caption(
-        "Uses `Automate-Animation/synctoon` when available at the configured repo path, "
-        "and pairs Hindi/English voiceover with motion & GIF export."
-    )
+    st.subheader("Step 5 — Render Stickman MP4 & Animated GIF")
+    st.caption("Synthesizes Hindi/English voiceover, builds `director_brief.json`, and exports MP4 + looping GIF.")
 
     make_gif = st.checkbox("Also generate looping animated GIF (.gif)", value=True)
 
     if not state.scenes:
-        st.info("Create and review scenes in Step 3 first.")
+        st.info("Create clips in Step 3 first.")
     else:
-        if st.button("Render Cartoon Video & GIF", type="primary"):
+        if st.button("Render Stickman Video & GIF", type="primary"):
             try:
-                with st.spinner("Generating narration audio, animating scenes, and rendering MP4/GIF..."):
-                    render_video_ffmpeg(state, create_gif=make_gif, synctoon_dir=synctoon_dir)
-                st.success("Cartoon animation rendered successfully.")
+                with st.spinner("Rendering stickman video and GIF..."):
+                    render_stickman_media(state, create_gif=make_gif, stickman_repo_dir=stickman_repo_dir)
+                st.success("Stickman media rendered successfully.")
             except subprocess.CalledProcessError:
-                st.error(
-                    "FFmpeg failed while rendering. Confirm `ffmpeg` is installed "
-                    "(via `packages.txt` on Streamlit Cloud)."
-                )
+                st.error("FFmpeg failed while rendering. Ensure `ffmpeg` is installed via `packages.txt`.")
 
         if state.output_video_path and Path(state.output_video_path).exists():
             st.markdown("### Rendered MP4 Video")
