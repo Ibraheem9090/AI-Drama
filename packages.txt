@@ -1,2 +1,2 @@
 ffmpeg
-libsndfile1
+fonts-noto-core
