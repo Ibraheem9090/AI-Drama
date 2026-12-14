@@ -1,6 +1,8 @@
 import contextlib
+import csv
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -18,23 +20,26 @@ from PIL import Image, ImageDraw
 
 NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
+SYNCTOON_REPO_URL = "https://github.com/Automate-Animation/synctoon.git"
 
-KIDS_STYLE_GUARDRAIL = (
-    "child-friendly kids animated show style, cute expressive character, big friendly eyes, "
-    "smooth rounded shapes, bright warm storybook colors, soft lighting, wholesome family animation"
+EXPRESSIVE_CARTOON_ANCHOR = (
+    "stylized 3D and illustrated cartoon character style with large expressive eyes, "
+    "smooth rounded proportions, warm soft lighting, clean expressive facial features, "
+    "and lively animated character appeal"
 )
 
-BLOCKED_KIDS_TERMS = [
-    "horror", "scary", "terrifying", "nightmare", "blood", "gore",
-    "violence", "violent", "weapon", "gun", "knife", "kill", "murder", "ghost", "creepy"
+BLOCKED_HARMFUL_TERMS = [
+    "gore", "bloodbath", "dismember", "non-consensual", "self-harm", "suicide"
 ]
 
 STYLE_ANCHORS: Dict[str, str] = {
-    "3D Kids": "cute stylized 3D kids animation, soft global illumination, rounded shapes, vibrant colors",
-    "Rural": "warm hand-painted Indian rural kids animation, golden hour sunlight, mud cottages, lush fields",
-    "Anime": "vibrant family-friendly anime kids art, big expressive eyes, warm sky lighting, clean cel shading",
-    "Dream Style": "ethereal painterly kids storybook illustration, soft glow, rich warm colors",
+    "Expressive 3D Cartoon": "stylized 3D cartoon animation, large expressive eyes, smooth rounded shapes, warm soft studio lighting",
+    "Illustrated Storybook Cartoon": "expressive illustrated cartoon art, big expressive eyes, smooth rounded characters, warm soft shading",
+    "Rural Cartoon": "warm hand-painted Indian rural cartoon animation, expressive characters, golden hour sunlight, mud cottages, lush fields",
+    "Anime Cartoon": "expressive family-friendly anime cartoon style, large expressive eyes, warm sky lighting, clean cel shading",
 }
+
+VISEMES = ["closed", "A_E", "O", "M_B_P", "F_V", "L_TH"]
 
 
 # ==============================================================================
@@ -46,67 +51,89 @@ class Scene:
     id: int
     narration: str
     visual_prompt: str
+    motion_cue: str = "expressive lip sync while speaking, head tilt, and gentle gesture"
+    emotion: str = "happy"
+    gesture: str = "explain"
+    zoom: str = "medium"
     duration_sec: float = 5.0
     image_path: Optional[str] = None
     audio_path: Optional[str] = None
+    frames_csv_path: Optional[str] = None
 
 
 @dataclass
 class ProjectState:
-    project_id: str = "kids_story_01"
+    project_id: str = "cartoon_story_01"
+    audience_mode: str = "Kids & Family"
     prompt: str = ""
     language: str = "Hindi"
-    style_template: str = "3D Kids"
-    character_sheet: str = "Cute young animated kid character with big friendly eyes, cheerful smile, and colorful outfit"
+    style_template: str = "Expressive 3D Cartoon"
+    character_sheet: str = (
+        "Expressive cartoon character with large eyes, rounded features, consistent outfit, "
+        "clear mouth expressions for lip sync, and warm soft lighting"
+    )
     aspect_ratio: str = "9:16"
     target_scenes: int = 4
     story_text: str = ""
     scenes: List[Scene] = field(default_factory=list)
     output_video_path: Optional[str] = None
+    output_gif_path: Optional[str] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
 # ==============================================================================
-# KIDS CHARACTER & ANIMATION GUARDRAILS
+# CARTOON STYLE & CHARACTER GUARDRAILS
 # ==============================================================================
 
-def sanitize_kids_text(
-    text: str,
-    fallback: str = "cute friendly kids animated character in a bright sunny playroom",
-) -> str:
+def sanitize_story_text(text: str, audience_mode: str, fallback: str) -> str:
     cleaned = (text or "").strip()
-    for term in BLOCKED_KIDS_TERMS:
+    for term in BLOCKED_HARMFUL_TERMS:
         cleaned = re.sub(rf"\b{re.escape(term)}\b", "", cleaned, flags=re.IGNORECASE)
+    if audience_mode == "Kids & Family":
+        for term in ["horror", "scary", "nightmare", "violent", "weapon", "gun", "knife"]:
+            cleaned = re.sub(rf"\b{re.escape(term)}\b", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.-")
     return cleaned if cleaned else fallback
 
 
 def build_locked_character_prompt(character_sheet: str) -> str:
-    safe_char = sanitize_kids_text(
+    safe_char = sanitize_story_text(
         character_sheet,
-        fallback="cute young animated character with big expressive eyes, cheerful smile, and colorful outfit",
+        audience_mode="Kids & Family",
+        fallback="expressive cartoon character with large eyes, rounded features, and consistent outfit",
     )
-    return f"LOCKED CHARACTER (exact same character in every scene): {safe_char}"
+    return f"LOCKED CARTOON CHARACTER (exact same character design across every scene): {safe_char}"
 
 
 def compose_scene_prompt(state: ProjectState, scene: Scene) -> str:
-    anchor = STYLE_ANCHORS.get(
-        state.style_template,
-        "cute stylized 3D kids animation, soft global illumination, rounded shapes, vibrant colors",
-    )
+    anchor = STYLE_ANCHORS.get(state.style_template, EXPRESSIVE_CARTOON_ANCHOR)
     locked_char = build_locked_character_prompt(state.character_sheet)
-    safe_scene = sanitize_kids_text(
+    safe_scene = sanitize_story_text(
         scene.visual_prompt,
-        fallback="kids character smiling and exploring a colorful sunny garden",
+        audience_mode=state.audience_mode,
+        fallback="cartoon character speaking expressively in a well-lit scene",
+    )
+    motion_note = sanitize_story_text(
+        scene.motion_cue,
+        audience_mode=state.audience_mode,
+        fallback="expressive lip sync, lively character motion, and warm shading",
+    )
+    tone_note = (
+        "whimsical kids-friendly cartoon tone"
+        if state.audience_mode == "Kids & Family"
+        else "rich dramatic and emotional storytelling rendered in the same expressive cartoon character style"
     )
     return (
-        f"{KIDS_STYLE_GUARDRAIL}. "
+        f"{EXPRESSIVE_CARTOON_ANCHOR}. "
         f"{anchor}. "
+        f"{tone_note}. "
         f"{locked_char}. "
         f"Scene action: {safe_scene}. "
-        f"Keep character design, face, hair, and outfit 100% consistent."
+        f"Emotion: {scene.emotion}. Gesture: {scene.gesture}. "
+        f"Animation & lip-sync cue: {motion_note}. "
+        f"Keep character face, eyes, hair, and outfit 100% consistent."
     )
 
 
@@ -115,11 +142,6 @@ def compose_scene_prompt(state: ProjectState, scene: Scene) -> str:
 # ==============================================================================
 
 class StatelessNvidiaClient:
-    """
-    Sends single-turn requests to NVIDIA NIM with bounded context so each
-    step stays isolated and never accumulates prior turns or raw drafts.
-    """
-
     def __init__(
         self,
         api_key: str,
@@ -134,7 +156,7 @@ class StatelessNvidiaClient:
         self,
         system_prompt: str,
         user_prompt: str,
-        max_tokens: int = 1024,
+        max_tokens: int = 1200,
         temperature: float = 0.7,
     ) -> str:
         if not self.api_key:
@@ -165,7 +187,7 @@ class StatelessNvidiaClient:
 
 
 # ==============================================================================
-# PIPELINE HELPERS (IMAGES + HINDI/ENGLISH VOICE + FFMPEG VIDEO)
+# PIPELINE HELPERS + SYNCTOON INTEGRATION
 # ==============================================================================
 
 def get_workspace_dir() -> Path:
@@ -174,7 +196,12 @@ def get_workspace_dir() -> Path:
     return base
 
 
-def parse_scenes_json(raw_text: str, story_text: str, target_scenes: int) -> List[Scene]:
+def parse_scenes_json(
+    raw_text: str,
+    story_text: str,
+    target_scenes: int,
+    audience_mode: str,
+) -> List[Scene]:
     cleaned = re.sub(r"```(?:json)?|```", "", raw_text).strip()
     match = re.search(r"\[.*\]", cleaned, re.DOTALL)
     if not match:
@@ -182,8 +209,9 @@ def parse_scenes_json(raw_text: str, story_text: str, target_scenes: int) -> Lis
         return [
             Scene(
                 id=i,
-                narration=sanitize_kids_text(sent, fallback="Let's go on a fun adventure!"),
-                visual_prompt=f"Cute kids animated character in scene {i}, bright colorful background",
+                narration=sanitize_story_text(sent, audience_mode, "Let's continue the story."),
+                visual_prompt=f"Expressive cartoon character in scene {i}, warm soft lighting",
+                motion_cue="expressive lip sync while speaking, gentle head and arm motion",
                 duration_sec=5.0,
             )
             for i, sent in enumerate(sentences[:target_scenes], start=1)
@@ -195,14 +223,24 @@ def parse_scenes_json(raw_text: str, story_text: str, target_scenes: int) -> Lis
         scenes.append(
             Scene(
                 id=int(item.get("id", idx)),
-                narration=sanitize_kids_text(
+                narration=sanitize_story_text(
                     str(item.get("narration", "")),
-                    fallback="Let's go on a fun adventure!",
+                    audience_mode,
+                    "Let's continue the story.",
                 ),
-                visual_prompt=sanitize_kids_text(
+                visual_prompt=sanitize_story_text(
                     str(item.get("visual_prompt", "")),
-                    fallback="Cute kids animated character smiling in a bright colorful scene",
+                    audience_mode,
+                    "Expressive cartoon character in a detailed animated scene",
                 ),
+                motion_cue=sanitize_story_text(
+                    str(item.get("motion_cue", "")),
+                    audience_mode,
+                    "expressive lip sync while speaking, natural body and facial animation",
+                ),
+                emotion=str(item.get("emotion", "happy")).strip() or "happy",
+                gesture=str(item.get("gesture", "explain")).strip() or "explain",
+                zoom=str(item.get("zoom", "medium")).strip() or "medium",
                 duration_sec=max(2.0, min(15.0, float(item.get("duration_sec", 5.0)))),
             )
         )
@@ -289,11 +327,99 @@ def get_audio_duration(wav_path: Path) -> float:
         return float(frames / rate)
 
 
+def build_synctoon_frame_plan(scene: Scene, fps: int = 24) -> Path:
+    """
+    Writes a synctoon-style per-frame animation table (video_frames_info.csv)
+    mapping frames to emotion, gesture, zoom, and mouth viseme cues.
+    """
+    out_csv = Path(scene.image_path).with_name(f"scene_{scene.id:02d}_frames.csv") if scene.image_path else (
+        get_workspace_dir() / f"scene_{scene.id:02d}_frames.csv"
+    )
+    total_frames = max(1, int(scene.duration_sec * fps))
+    words = [w for w in re.split(r"\s+", scene.narration.strip()) if w]
+
+    with open(out_csv, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["frame", "time_sec", "emotion", "gesture", "zoom", "viseme", "word"])
+        for frame_idx in range(total_frames):
+            t_sec = round(frame_idx / fps, 3)
+            if words:
+                w_idx = min(len(words) - 1, int((frame_idx / total_frames) * len(words)))
+                word = words[w_idx]
+                viseme = VISEMES[(frame_idx // 3) % len(VISEMES)]
+            else:
+                word = ""
+                viseme = "closed"
+            writer.writerow([frame_idx, t_sec, scene.emotion, scene.gesture, scene.zoom, viseme, word])
+
+    scene.frames_csv_path = str(out_csv)
+    return out_csv
+
+
+def try_run_synctoon_cli(
+    synctoon_dir: Path,
+    script_file: Path,
+    audio_file: Path,
+    out_dir: Path,
+    fps: int = 24,
+) -> Optional[Path]:
+    """
+    Runs Automate-Animation/synctoon's create_animation.py from core/ if present.
+    Returns the rendered video path if successful, or None to fall back.
+    """
+    core_dir = synctoon_dir / "core"
+    entry = core_dir / "create_animation.py"
+    if not entry.exists():
+        return None
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "python",
+        "create_animation.py",
+        "--script",
+        str(script_file.resolve()),
+        "--audio",
+        str(audio_file.resolve()),
+        "--out-dir",
+        str(out_dir.resolve()),
+        "--fps",
+        str(fps),
+    ]
+    try:
+        subprocess.run(cmd, cwd=str(core_dir), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        mp4_candidates = sorted(out_dir.glob("*.mp4"))
+        return mp4_candidates[0] if mp4_candidates else None
+    except subprocess.CalledProcessError:
+        return None
+
+
+def export_animated_gif(mp4_path: Path, gif_path: Path, width: int = 480) -> Path:
+    vf_filter = (
+        f"fps=12,scale={width}:-1:flags=lanczos,"
+        f"split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+    )
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(mp4_path),
+        "-vf",
+        vf_filter,
+        "-loop",
+        "0",
+        str(gif_path),
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return gif_path
+
+
 def render_video_ffmpeg(
     state: ProjectState,
     image_fn: Callable[[str, str, Path], Path] = generate_scene_image,
     tts_fn: Callable[[str, str, Path], Path] = synthesize_narration_audio,
     fps: int = 24,
+    create_gif: bool = True,
+    synctoon_dir: Optional[Path] = None,
 ) -> Path:
     proj_dir = get_workspace_dir() / state.project_id
     assets_dir = proj_dir / "assets"
@@ -324,40 +450,64 @@ def render_video_ffmpeg(
 
         audio_dur = get_audio_duration(audio_file)
         clip_dur = max(scene.duration_sec, audio_dur + 0.3)
-        total_frames = max(1, int(clip_dur * fps))
-        clip_file = assets_dir / f"clip_{scene.id:02d}.mp4"
+        scene.duration_sec = clip_dur
+        build_synctoon_frame_plan(scene, fps=fps)
 
-        vf_filter = (
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
-            f"zoompan=z='min(zoom+0.0008,1.12)':d={total_frames}:s={width}x{height}:fps={fps},"
-            f"format=yuv420p"
-        )
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-loop",
-            "1",
-            "-i",
-            str(img_file),
-            "-i",
-            str(audio_file),
-            "-vf",
-            vf_filter,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-t",
-            f"{clip_dur:.2f}",
-            "-shortest",
-            str(clip_file),
-        ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        clip_file = assets_dir / f"clip_{scene.id:02d}.mp4"
+        synctoon_clip: Optional[Path] = None
+
+        if synctoon_dir and synctoon_dir.exists():
+            script_txt = assets_dir / f"scene_{scene.id:02d}_script.txt"
+            script_txt.write_text(scene.narration, encoding="utf-8")
+            synctoon_clip = try_run_synctoon_cli(
+                synctoon_dir=synctoon_dir,
+                script_file=script_txt,
+                audio_file=audio_file,
+                out_dir=assets_dir / f"synctoon_scene_{scene.id:02d}",
+                fps=fps,
+            )
+
+        if synctoon_clip and synctoon_clip.exists():
+            clip_file = synctoon_clip
+        else:
+            total_frames = max(1, int(clip_dur * fps))
+            # Speech-cadence motion & gentle zoom/pan driven by scene cues
+            amp_z = 0.06 if scene.zoom in ("in", "close") else 0.04
+            vf_filter = (
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+                f"zoompan=z='1.04+{amp_z}*abs(sin(on*0.22))':"
+                f"x='(iw-iw/zoom)/2 + (iw*0.015)*sin(on*0.28)':"
+                f"y='(ih-ih/zoom)/2 + (ih*0.012)*abs(sin(on*0.35))':"
+                f"d={total_frames}:s={width}x{height}:fps={fps},"
+                f"format=yuv420p"
+            )
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loop",
+                "1",
+                "-i",
+                str(img_file),
+                "-i",
+                str(audio_file),
+                "-vf",
+                vf_filter,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-t",
+                f"{clip_dur:.2f}",
+                "-shortest",
+                str(clip_file),
+            ]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
         clip_paths.append(clip_file)
 
     concat_list = assets_dir / "clips.txt"
@@ -381,6 +531,12 @@ def render_video_ffmpeg(
     ]
     subprocess.run(concat_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     state.output_video_path = str(final_video)
+
+    if create_gif:
+        gif_out = proj_dir / "final_story.gif"
+        export_animated_gif(final_video, gif_out, width=480 if state.aspect_ratio == "9:16" else 640)
+        state.output_gif_path = str(gif_out)
+
     return final_video
 
 
@@ -388,7 +544,7 @@ def render_video_ffmpeg(
 # STREAMLIT APP
 # ==============================================================================
 
-st.set_page_config(page_title="Kids Animated Story Studio", layout="wide")
+st.set_page_config(page_title="Expressive Cartoon Story Studio", layout="wide")
 
 if "project_state" not in st.session_state:
     st.session_state.project_state = ProjectState()
@@ -409,25 +565,40 @@ with st.sidebar:
     )
     model_name = st.text_input("NVIDIA Model ID", value=DEFAULT_NVIDIA_MODEL)
     state.project_id = st.text_input("Project ID", value=state.project_id)
+    synctoon_path_str = st.text_input(
+        "synctoon Repo Path (optional)",
+        value="./synctoon",
+        help=f"Clone {SYNCTOON_REPO_URL} here to invoke create_animation.py directly.",
+    )
 
 client = StatelessNvidiaClient(api_key=api_key, model=model_name, enable_thinking=False)
+synctoon_dir = Path(synctoon_path_str).expanduser() if synctoon_path_str.strip() else None
 
-st.title("5-Step Kids Animated Story Studio")
-st.caption("Context-isolated pipeline • Kids animation & locked character guardrail • Hindi & English ready")
+st.title("5-Step Expressive Cartoon Story Studio")
+st.caption(
+    "Context-isolated pipeline • Expressive cartoon characters (Kids & Adult stories) • "
+    "synctoon frame/viseme cues, voiceover, MP4 & animated GIF"
+)
 
 tabs = st.tabs([
     "1. Prompt & Setup",
     "2. Story Draft",
     "3. Scene Editor",
-    "4. Scene Images",
-    "5. Video Render",
+    "4. Scene Images & Cues",
+    "5. Video & GIF Render",
 ])
 
 # --- STEP 1: PROMPT & SETUP ---
 with tabs[0]:
-    st.subheader("Step 1 — Kids Story Prompt, Character Lock & Style")
-    col1, col2, col3 = st.columns(3)
+    st.subheader("Step 1 — Storyline Mode, Language, Cartoon Style & Character Lock")
+    col1, col2, col3, col4 = st.columns(4)
     with col1:
+        state.audience_mode = st.selectbox(
+            "Storyline Depth",
+            options=["Kids & Family", "Adult Detailed Story"],
+            index=0 if state.audience_mode == "Kids & Family" else 1,
+        )
+    with col2:
         state.language = st.selectbox(
             "Story & Narration Language",
             options=["Hindi", "English", "Other"],
@@ -435,9 +606,9 @@ with tabs[0]:
         )
         if state.language == "Other":
             state.language = st.text_input("Specify Language", value="Hindi")
-    with col2:
+    with col3:
         state.style_template = st.selectbox(
-            "Kids Visual Template",
+            "Cartoon Visual Template",
             options=list(STYLE_ANCHORS.keys()),
             index=(
                 list(STYLE_ANCHORS.keys()).index(state.style_template)
@@ -445,7 +616,7 @@ with tabs[0]:
                 else 0
             ),
         )
-    with col3:
+    with col4:
         state.aspect_ratio = st.selectbox(
             "Aspect Ratio",
             options=["9:16", "16:9"],
@@ -454,41 +625,45 @@ with tabs[0]:
 
     state.target_scenes = st.slider("Number of Scenes", min_value=2, max_value=8, value=state.target_scenes)
     state.character_sheet = st.text_input(
-        "Locked Kids Character Bible (kept consistent across all scenes)",
+        "Locked Cartoon Character Bible (consistent across every scene)",
         value=state.character_sheet,
-        help="Example: Chiku, a cute 7-year-old boy with curly black hair, big bright eyes, yellow t-shirt, and blue shorts",
     )
     state.prompt = st.text_area(
-        "Enter your kids story prompt (in any language)",
+        "Enter your story prompt (kids or detailed adult storyline, in any language)",
         value=state.prompt,
         height=120,
-        placeholder="उदाहरण: एक छोटे बच्चे को बगीचे में एक प्यारा सा बोलता हुआ तोता मिलता है...",
     )
 
 # --- STEP 2: STORY IN TARGET LANGUAGE ---
 with tabs[1]:
-    st.subheader(f"Step 2 — Kids Story in {state.language}")
-    max_words = st.slider("Target Story Word Count Cap", min_value=80, max_value=350, value=160, step=20)
+    st.subheader(f"Step 2 — Story in {state.language} ({state.audience_mode})")
+    default_cap = 160 if state.audience_mode == "Kids & Family" else 320
+    max_words = st.slider("Target Story Word Count Cap", min_value=80, max_value=500, value=default_cap, step=20)
 
     if st.button("Generate / Regenerate Story", type="primary"):
         if not state.prompt.strip():
             st.warning("Please enter a story prompt in Step 1 first.")
         else:
-            with st.spinner("Generating child-friendly story..."):
-                safe_prompt = sanitize_kids_text(state.prompt, fallback="a happy kids adventure")
-                safe_char = build_locked_character_prompt(state.character_sheet)
+            with st.spinner("Generating cartoon story with stateless context..."):
+                safe_prompt = sanitize_story_text(state.prompt, state.audience_mode, "an expressive cartoon adventure")
+                locked_char = build_locked_character_prompt(state.character_sheet)
+                depth_rule = (
+                    "Write a short, wholesome, child-friendly story with a clear beginning, middle, and ending."
+                    if state.audience_mode == "Kids & Family"
+                    else "Write a rich, detailed, character-driven storyline with clear emotional beats, dialogue/narration flow, and a strong resolution, while keeping it in a stylized cartoon character world."
+                )
                 sys_prompt = (
-                    f"You are a kids animated story writer. Write a short, wholesome, child-friendly story strictly in {state.language}. "
-                    f"Keep it under {max_words} words with a clear beginning, middle, and ending. "
-                    "Never include scary, violent, or dark themes. Output ONLY the story text."
+                    f"You are a cartoon scriptwriter. {depth_rule} "
+                    f"Write strictly in {state.language} and keep it under {max_words} words. "
+                    "Output ONLY the story text."
                 )
                 story_out = client.chat_stateless(
                     system_prompt=sys_prompt,
-                    user_prompt=f"{safe_char}\nPrompt: {safe_prompt}",
-                    max_tokens=900,
+                    user_prompt=f"{locked_char}\nPrompt: {safe_prompt}",
+                    max_tokens=1400,
                     temperature=0.7,
                 )
-                state.story_text = sanitize_kids_text(story_out, fallback=story_out)
+                state.story_text = sanitize_story_text(story_out, state.audience_mode, story_out)
 
     state.story_text = st.text_area(
         "Edit Story Before Scene Breakdown",
@@ -498,87 +673,111 @@ with tabs[1]:
 
 # --- STEP 3: SCENE BREAKDOWN & SCENE EDITOR ---
 with tabs[2]:
-    st.subheader("Step 3 — Scene Breakdown & Manual Scene Editor")
+    st.subheader("Step 3 — Scene Breakdown, Emotion/Gesture & Lip-Sync Cues")
 
     if st.button("Build / Rebuild Scenes from Story", type="primary"):
         if not state.story_text.strip():
             st.warning("Generate or write a story in Step 2 first.")
         else:
-            with st.spinner("Splitting story into child-friendly scenes..."):
-                trimmed_story = state.story_text.strip()[:2000]
+            with st.spinner("Splitting story into animated cartoon scenes..."):
+                trimmed_story = state.story_text.strip()[:2500]
                 locked_char = build_locked_character_prompt(state.character_sheet)
                 sys_prompt = (
-                    "Convert the story into a JSON array of child-friendly kids animation scenes. "
+                    "Convert the story into a JSON array of animated cartoon scenes. "
                     "Each scene object must have: "
                     '"id" (integer starting at 1), '
-                    f'"narration" (short friendly spoken line in {state.language}), '
-                    '"visual_prompt" (concise visual description in English for a kids animated character, keeping the main character identical across scenes), '
+                    f'"narration" (spoken dialogue/narration line in {state.language} for lip sync and voiceover), '
+                    '"visual_prompt" (concise visual scene description in English using expressive large-eyed cartoon characters), '
+                    '"motion_cue" (character movement and mouth lip-sync cue in English), '
+                    '"emotion" (one of happy, curious, excited, thoughtful, surprised), '
+                    '"gesture" (one of explain, wave, point, nod, celebrate), '
+                    '"zoom" (one of medium, in, wide), '
                     '"duration_sec" (number between 3 and 8). '
-                    "Avoid any scary or violent elements. Return ONLY valid JSON."
+                    "Return ONLY valid JSON."
                 )
                 raw_json = client.chat_stateless(
                     system_prompt=sys_prompt,
                     user_prompt=f"{locked_char}\nCreate {state.target_scenes} scenes:\n{trimmed_story}",
-                    max_tokens=1200,
+                    max_tokens=1500,
                     temperature=0.4,
                 )
-                state.scenes = parse_scenes_json(raw_json, trimmed_story, state.target_scenes)
+                state.scenes = parse_scenes_json(raw_json, trimmed_story, state.target_scenes, state.audience_mode)
 
     if not state.scenes:
         st.info("No scenes yet. Click **Build / Rebuild Scenes from Story** above.")
     else:
         for idx, scene in enumerate(state.scenes):
-            with st.expander(f"Scene {scene.id} ({scene.duration_sec:.1f}s)", expanded=True):
+            with st.expander(f"Scene {scene.id} ({scene.duration_sec:.1f}s • {scene.emotion})", expanded=True):
                 c1, c2 = st.columns([2, 2])
                 with c1:
                     new_narration = st.text_area(
-                        f"Narration ({state.language})",
+                        f"Narration / Dialogue for Lip Sync ({state.language})",
                         value=scene.narration,
                         key=f"narration_{scene.id}_{idx}",
-                        height=90,
+                        height=80,
+                    )
+                    new_motion = st.text_input(
+                        "Movement & Lip-Sync Cue (English)",
+                        value=scene.motion_cue,
+                        key=f"motion_{scene.id}_{idx}",
                     )
                 with c2:
                     new_visual = st.text_area(
                         "Visual Prompt (English)",
                         value=scene.visual_prompt,
                         key=f"visual_{scene.id}_{idx}",
-                        height=90,
+                        height=80,
                     )
-                new_dur = st.number_input(
-                    "Duration (sec)",
-                    min_value=2.0,
-                    max_value=15.0,
-                    value=float(scene.duration_sec),
-                    step=0.5,
-                    key=f"dur_{scene.id}_{idx}",
-                )
+                    m1, m2, m3 = st.columns(3)
+                    with m1:
+                        new_emotion = st.text_input("Emotion", value=scene.emotion, key=f"emo_{scene.id}_{idx}")
+                    with m2:
+                        new_gesture = st.text_input("Gesture", value=scene.gesture, key=f"ges_{scene.id}_{idx}")
+                    with m3:
+                        new_dur = st.number_input(
+                            "Duration (s)",
+                            min_value=2.0,
+                            max_value=15.0,
+                            value=float(scene.duration_sec),
+                            step=0.5,
+                            key=f"dur_{scene.id}_{idx}",
+                        )
 
                 if new_narration != scene.narration:
                     scene.narration = new_narration
                     scene.audio_path = None
-                if new_visual != scene.visual_prompt:
+                if (
+                    new_visual != scene.visual_prompt
+                    or new_motion != scene.motion_cue
+                    or new_emotion != scene.emotion
+                    or new_gesture != scene.gesture
+                ):
                     scene.visual_prompt = new_visual
+                    scene.motion_cue = new_motion
+                    scene.emotion = new_emotion
+                    scene.gesture = new_gesture
                     scene.image_path = None
                 scene.duration_sec = float(new_dur)
 
-# --- STEP 4: PER-SCENE IMAGES ---
+# --- STEP 4: PER-SCENE IMAGES & SYNCTOON FRAME CUES ---
 with tabs[3]:
-    st.subheader("Step 4 — Scene-by-Scene Kids Character Image Generation")
+    st.subheader("Step 4 — Scene Images & synctoon Frame/Viseme Cues")
     st.caption(
-        "Enforces Kids Animation Guardrail + Locked Character Bible + Scene Action on every image."
+        "Generates expressive cartoon character visuals and builds per-frame animation/viseme schedules."
     )
 
     if not state.scenes:
         st.info("Create scenes in Step 3 first.")
     else:
-        if st.button("Generate All Scene Images", type="primary"):
+        if st.button("Generate All Scene Images & Frame Plans", type="primary"):
             assets_dir = get_workspace_dir() / state.project_id / "assets"
             assets_dir.mkdir(parents=True, exist_ok=True)
-            with st.spinner("Generating kids character scene images..."):
+            with st.spinner("Generating scene images and synctoon frame tables..."):
                 for scene in state.scenes:
                     composed = compose_scene_prompt(state, scene)
                     out_img = assets_dir / f"scene_{scene.id:02d}.png"
                     scene.image_path = str(generate_scene_image(composed, state.aspect_ratio, out_img))
+                    build_synctoon_frame_plan(scene, fps=24)
 
         img_cols = st.columns(2)
         for i, scene in enumerate(state.scenes):
@@ -589,6 +788,9 @@ with tabs[3]:
                 else:
                     st.caption("Image not generated yet.")
 
+                if scene.frames_csv_path and Path(scene.frames_csv_path).exists():
+                    st.caption(f"Frame/viseme plan ready: `{Path(scene.frames_csv_path).name}`")
+
                 if st.button(f"Regenerate Scene {scene.id} Image", key=f"regen_img_{scene.id}"):
                     assets_dir = get_workspace_dir() / state.project_id / "assets"
                     assets_dir.mkdir(parents=True, exist_ok=True)
@@ -596,24 +798,27 @@ with tabs[3]:
                         composed = compose_scene_prompt(state, scene)
                         out_img = assets_dir / f"scene_{scene.id:02d}.png"
                         scene.image_path = str(generate_scene_image(composed, state.aspect_ratio, out_img))
+                        build_synctoon_frame_plan(scene, fps=24)
                     st.rerun()
 
-# --- STEP 5: SHORT VIDEO RENDER ---
+# --- STEP 5: VIDEO & ANIMATED GIF RENDER ---
 with tabs[4]:
-    st.subheader("Step 5 — Render Kids Animated Video with Narration Audio")
+    st.subheader("Step 5 — Render Moving Cartoon MP4 & Looping GIF (synctoon + FFmpeg)")
     st.caption(
-        "Synthesizes Hindi/English narration audio per scene, animates scene images via `ffmpeg`, "
-        "and stitches the final MP4 video."
+        "Uses `Automate-Animation/synctoon` when available at the configured repo path, "
+        "and pairs Hindi/English voiceover with motion & GIF export."
     )
+
+    make_gif = st.checkbox("Also generate looping animated GIF (.gif)", value=True)
 
     if not state.scenes:
         st.info("Create and review scenes in Step 3 first.")
     else:
-        if st.button("Render MP4 Video", type="primary"):
+        if st.button("Render Cartoon Video & GIF", type="primary"):
             try:
-                with st.spinner("Generating voiceover audio, rendering scene clips, and stitching MP4..."):
-                    video_file = render_video_ffmpeg(state)
-                st.success("Kids animated video and narration audio rendered successfully.")
+                with st.spinner("Generating narration audio, animating scenes, and rendering MP4/GIF..."):
+                    render_video_ffmpeg(state, create_gif=make_gif, synctoon_dir=synctoon_dir)
+                st.success("Cartoon animation rendered successfully.")
             except subprocess.CalledProcessError:
                 st.error(
                     "FFmpeg failed while rendering. Confirm `ffmpeg` is installed "
@@ -621,6 +826,7 @@ with tabs[4]:
                 )
 
         if state.output_video_path and Path(state.output_video_path).exists():
+            st.markdown("### Rendered MP4 Video")
             st.video(state.output_video_path)
             with open(state.output_video_path, "rb") as vf:
                 st.download_button(
@@ -628,4 +834,15 @@ with tabs[4]:
                     data=vf.read(),
                     file_name=f"{state.project_id}.mp4",
                     mime="video/mp4",
+                )
+
+        if state.output_gif_path and Path(state.output_gif_path).exists():
+            st.markdown("### Animated GIF")
+            st.image(state.output_gif_path, use_container_width=True)
+            with open(state.output_gif_path, "rb") as gf:
+                st.download_button(
+                    label="Download Animated GIF",
+                    data=gf.read(),
+                    file_name=f"{state.project_id}.gif",
+                    mime="image/gif",
                 )
