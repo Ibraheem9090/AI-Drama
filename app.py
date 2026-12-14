@@ -1,20 +1,20 @@
+import contextlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+import wave
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-import numpy as np
 import requests
-import soundfile as sf
 import streamlit as st
 from PIL import Image, ImageDraw
 
-MISTRAL_CHAT_URL = "https://api.mistral.ai/v1/chat/completions"
-DEFAULT_MISTRAL_MODEL = "mistral-large-4"
+NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 
 STYLE_ANCHORS: Dict[str, str] = {
     "Rural": "warm hand-painted Indian rural animation, golden hour sunlight, mud cottages, lush fields",
@@ -56,28 +56,34 @@ class ProjectState:
 
 
 # ==============================================================================
-# STATELESS MISTRAL CLIENT (FRESH CONTEXT PER STEP)
+# STATELESS NVIDIA NIM CLIENT (FRESH CONTEXT PER STEP)
 # ==============================================================================
 
-class StatelessMistralClient:
+class StatelessNvidiaClient:
     """
-    Sends single-turn requests with bounded output tokens so each step stays
-    isolated and never accumulates prior turns or raw drafts in context.
+    Sends single-turn requests to NVIDIA NIM with bounded context so each
+    step stays isolated and never accumulates prior turns or raw drafts.
     """
 
-    def __init__(self, api_key: str, model: str = DEFAULT_MISTRAL_MODEL) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str = DEFAULT_NVIDIA_MODEL,
+        enable_thinking: bool = False,
+    ) -> None:
         self.api_key = api_key.strip()
-        self.model = model.strip() or DEFAULT_MISTRAL_MODEL
+        self.model = model.strip() or DEFAULT_NVIDIA_MODEL
+        self.enable_thinking = enable_thinking
 
     def chat_stateless(
         self,
         system_prompt: str,
         user_prompt: str,
-        max_tokens: int = 600,
-        temperature: float = 0.6,
+        max_tokens: int = 1024,
+        temperature: float = 0.7,
     ) -> str:
         if not self.api_key:
-            raise ValueError("Missing MISTRAL_API_KEY. Add it in Streamlit Secrets or the sidebar.")
+            raise ValueError("Missing NVIDIA_API_KEY. Add it in Streamlit Secrets or the sidebar.")
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -91,17 +97,16 @@ class StatelessMistralClient:
             ],
             "max_tokens": max_tokens,
             "temperature": temperature,
+            "chat_template_kwargs": {
+                "enable_thinking": self.enable_thinking,
+            },
         }
 
-        resp = requests.post(MISTRAL_CHAT_URL, headers=headers, json=payload, timeout=90)
-        if resp.status_code == 400 and self.model == "mistral-large-4":
-            # Fallback if endpoint expects full Hugging Face repo naming
-            payload["model"] = "mistralai/mistral-large-4-1t-a52b"
-            resp = requests.post(MISTRAL_CHAT_URL, headers=headers, json=payload, timeout=90)
-
+        resp = requests.post(NVIDIA_CHAT_URL, headers=headers, json=payload, timeout=120)
         resp.raise_for_status()
         data = resp.json()
-        return (data["choices"][0]["message"]["content"] or "").strip()
+        message = data["choices"][0]["message"]
+        return (message.get("content") or "").strip()
 
 
 # ==============================================================================
@@ -157,16 +162,22 @@ def default_scene_image(prompt: str, aspect_ratio: str, out_path: Path) -> Path:
 def default_scene_audio(text: str, language: str, out_path: Path) -> Path:
     sr = 24000
     duration = max(2.0, min(10.0, len(text) * 0.06))
-    samples = np.zeros(int(sr * duration), dtype=np.float32)
-    sf.write(str(out_path), samples, sr)
+    num_frames = int(sr * duration)
+    with wave.open(str(out_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(b"\x00\x00" * num_frames)
     return out_path
 
 
 def get_audio_duration(wav_path: Path) -> float:
-    data, sr = sf.read(str(wav_path))
-    if sr <= 0:
-        return 3.0
-    return float(len(data) / sr)
+    with contextlib.closing(wave.open(str(wav_path), "rb")) as wf:
+        frames = wf.getnframes()
+        rate = wf.getframerate()
+        if rate <= 0:
+            return 3.0
+        return float(frames / rate)
 
 
 def render_video_ffmpeg(
@@ -183,14 +194,22 @@ def render_video_ffmpeg(
     clip_paths: List[Path] = []
 
     for scene in state.scenes:
-        img_file = Path(scene.image_path) if scene.image_path else (assets_dir / f"scene_{scene.id:02d}.png")
+        img_file = (
+            Path(scene.image_path)
+            if scene.image_path
+            else (assets_dir / f"scene_{scene.id:02d}.png")
+        )
         if not img_file.exists():
             anchor = STYLE_ANCHORS.get(state.style_template, "stylized animated illustration")
             composed = f"{anchor}. Character: {state.character_sheet}. Scene: {scene.visual_prompt}."
             img_file = image_fn(composed, state.aspect_ratio, img_file)
             scene.image_path = str(img_file)
 
-        audio_file = Path(scene.audio_path) if scene.audio_path else (assets_dir / f"scene_{scene.id:02d}.wav")
+        audio_file = (
+            Path(scene.audio_path)
+            if scene.audio_path
+            else (assets_dir / f"scene_{scene.id:02d}.wav")
+        )
         if not audio_file.exists():
             audio_file = tts_fn(scene.narration, state.language, audio_file)
             scene.audio_path = str(audio_file)
@@ -268,26 +287,26 @@ if "project_state" not in st.session_state:
 
 state: ProjectState = st.session_state.project_state
 
-# Sidebar: API Key + Model + Project ID
+# Sidebar: NVIDIA API Key + Model + Project ID
 with st.sidebar:
     st.header("Configuration")
-    secret_key = st.secrets.get("MISTRAL_API_KEY", "") if hasattr(st, "secrets") else ""
-    env_key = os.environ.get("MISTRAL_API_KEY", "")
+    secret_key = st.secrets.get("NVIDIA_API_KEY", "") if hasattr(st, "secrets") else ""
+    env_key = os.environ.get("NVIDIA_API_KEY", "")
     default_key = secret_key or env_key
 
     api_key = st.text_input(
-        "Mistral API Key",
+        "NVIDIA API Key",
         value=default_key,
         type="password",
-        help="Loaded from st.secrets['MISTRAL_API_KEY'] or MISTRAL_API_KEY env var when deployed.",
+        help="Loaded from st.secrets['NVIDIA_API_KEY'] or NVIDIA_API_KEY env var.",
     )
-    model_name = st.text_input("Mistral Model ID", value=DEFAULT_MISTRAL_MODEL)
+    model_name = st.text_input("NVIDIA Model ID", value=DEFAULT_NVIDIA_MODEL)
     state.project_id = st.text_input("Project ID", value=state.project_id)
 
-client = StatelessMistralClient(api_key=api_key, model=model_name)
+client = StatelessNvidiaClient(api_key=api_key, model=model_name, enable_thinking=False)
 
 st.title("5-Step Animated Story Studio")
-st.caption("Context-isolated pipeline powered by Mistral Large 4 • Hindi & English ready")
+st.caption("Context-isolated pipeline powered by NVIDIA NIM • Hindi & English ready")
 
 tabs = st.tabs([
     "1. Prompt & Setup",
@@ -313,9 +332,11 @@ with tabs[0]:
         state.style_template = st.selectbox(
             "Visual Template",
             options=list(STYLE_ANCHORS.keys()),
-            index=list(STYLE_ANCHORS.keys()).index(state.style_template)
-            if state.style_template in STYLE_ANCHORS
-            else 0,
+            index=(
+                list(STYLE_ANCHORS.keys()).index(state.style_template)
+                if state.style_template in STYLE_ANCHORS
+                else 0
+            ),
         )
     with col3:
         state.aspect_ratio = st.selectbox(
@@ -354,7 +375,7 @@ with tabs[1]:
                 state.story_text = client.chat_stateless(
                     system_prompt=sys_prompt,
                     user_prompt=f"Prompt: {state.prompt.strip()}",
-                    max_tokens=450,
+                    max_tokens=900,
                     temperature=0.7,
                 )
 
@@ -386,7 +407,7 @@ with tabs[2]:
                 raw_json = client.chat_stateless(
                     system_prompt=sys_prompt,
                     user_prompt=f"Create {state.target_scenes} scenes:\n{trimmed_story}",
-                    max_tokens=700,
+                    max_tokens=1200,
                     temperature=0.4,
                 )
                 state.scenes = parse_scenes_json(raw_json, trimmed_story, state.target_scenes)
@@ -483,7 +504,10 @@ with tabs[4]:
                     video_file = render_video_ffmpeg(state)
                 st.success("Video rendered successfully.")
             except subprocess.CalledProcessError:
-                st.error("FFmpeg failed while rendering. Confirm `ffmpeg` is installed (via `packages.txt` on Streamlit Cloud).")
+                st.error(
+                    "FFmpeg failed while rendering. Confirm `ffmpeg` is installed "
+                    "(via `packages.txt` on Streamlit Cloud)."
+                )
 
         if state.output_video_path and Path(state.output_video_path).exists():
             st.video(state.output_video_path)
